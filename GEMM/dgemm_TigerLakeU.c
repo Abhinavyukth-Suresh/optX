@@ -1,262 +1,224 @@
-/*DGEMM code; Tried to optimize for TigerLakeU CPUS*/
+/* Row-major C += A*B. Nonoverlapping matrices, strides in doubles.
+   GCC: gcc -O3 -march=native -std=c11 -c dgemm.c
+   -DBENCH and link -lopenblas for the single-thread OpenBLAS comparison
+   Set OPENBLAS_NUM_THREADS=1, OMP_NUM_THREADS=1 and OMP_THREAD_LIMIT=1
+   Run benchmark with optional [square size] [odd repetitions 1..31]
+   Requires AVX-512F*/
+#define _POSIX_C_SOURCE 200809L
 #include <immintrin.h>
 #include <stdlib.h>
-#include <time.h>
-#include<stdio.h>
-#include<string.h>
-
-#define TO_STRING_HELPER(X)   #X
-#define TO_STRING(X)          TO_STRING_HELPER(X)
-
-#if defined(__ICC) || defined(__ICL)
-  #define UNROLL_LOOP(n)      _Pragma(TO_STRING(unroll (n)))
-#elif defined(__clang__)
-  #define UNROLL_LOOP(n)      _Pragma(TO_STRING(unroll (n)))
-#elif defined(__GNUC__) && !defined(__clang__)
-  #define UNROLL_LOOP(n)      _Pragma(TO_STRING(GCC unroll (16)))
-#elif defined(_MSC_BUILD)
-  #pragma message ("Microsoft Visual C++ (MSVC) detected: Loop unrolling not supported!")
-  #define UNROLL_LOOP(n)
-#else
-  #warning "Unknown compiler: Loop unrolling not supported!"
-  #define UNROLL_LOOP(n)
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <assert.h>
+#ifndef MR
+#define MR 12
 #endif
+#ifndef NR
+#define NR 16
+#endif
+#ifndef MC
+#define MC 2052
+#endif
+#ifndef KC
+#define KC 256
+#endif
+#ifndef NC
+#define NC 256
+#endif
+_Static_assert(MR>0 && NR>0 && NR%8==0 && MC>0 && KC>0 && NC>0,"invalid tile");
+static inline size_t smaller(size_t a,size_t b){ return a<b?a:b; }
+static inline size_t up(size_t a,size_t b){ return (a+b-1)/b*b; }
 
-
-#define k_b 512   
-#define m_b 32
-#define m_r 8
-#define n_r 4
-
-void inner_kernel(double* __restrict__ hat_a,
-                  double* __restrict__ hat_b,
-                  double* __restrict__ hat_c,
-                  int ldc) {
-    __m256d R00 = _mm256_setzero_pd();
-    __m256d R01 = _mm256_setzero_pd();
-    __m256d R02 = _mm256_setzero_pd();
-    __m256d R03 = _mm256_setzero_pd();
-
-    for (int i = 0; i < k_b; ++i) {
-        _mm_prefetch((char*)(hat_a + 16), _MM_HINT_T0);
-        _mm_prefetch((char*)(hat_b + 16), _MM_HINT_T0);
-
-        __m256d B = _mm256_load_pd(hat_b);
-
-        asm volatile(
-            "vfmadd231pd   0(%[hat_a])%{1to4}, %[B], %[R00]\n\t"
-            "vfmadd231pd   8(%[hat_a])%{1to4}, %[B], %[R01]\n\t"
-            "vfmadd231pd  16(%[hat_a])%{1to4}, %[B], %[R02]\n\t"
-            "vfmadd231pd  24(%[hat_a])%{1to4}, %[B], %[R03]\n\t"
-            : [R00] "+v" (R00), [R01] "+v" (R01), [R02] "+v" (R02), [R03] "+v" (R03)
-            : [B] "v" (B), [hat_a] "r" (hat_a)
-            : "memory"
-        );
-
-        hat_a += m_r;
-        hat_b += n_r;
+/* A packed as [row tile][depth][row], B as [column tile][depth][column]. */
+static inline __attribute__((always_inline)) void kernel(size_t k,const double *restrict a,
+                          const double *restrict b,double *restrict c,size_t ld,
+                          size_t ar,size_t ap,size_t bp){
+    __m512d sum[MR][NR/8];
+    for(int i=0;i<MR;i++)
+        for(int j=0;j<NR/8;j++) sum[i][j]=_mm512_loadu_pd(c+i*ld+8*j);
+    #pragma GCC unroll 2
+    for(size_t p=0;p<k;p++){
+        __m512d v[NR/8];
+        for(int j=0;j<NR/8;j++) v[j]=_mm512_loadu_pd(b+p*bp+8*j);
+        #pragma GCC unroll 16
+        for(int i=0;i<MR;i++){
+            __m512d x=_mm512_set1_pd(a[p*ap+i*ar]);
+            for(int j=0;j<NR/8;j++) sum[i][j]=_mm512_fmadd_pd(x,v[j],sum[i][j]);
+        }
     }
-
-    _mm256_storeu_pd(hat_c + 0 * ldc, _mm256_add_pd(_mm256_loadu_pd(hat_c + 0 * ldc), R00));
-    _mm256_storeu_pd(hat_c + 1 * ldc, _mm256_add_pd(_mm256_loadu_pd(hat_c + 1 * ldc), R01));
-    _mm256_storeu_pd(hat_c + 2 * ldc, _mm256_add_pd(_mm256_loadu_pd(hat_c + 2 * ldc), R02));
-    _mm256_storeu_pd(hat_c + 3 * ldc, _mm256_add_pd(_mm256_loadu_pd(hat_c + 3 * ldc), R03));
+    for(int i=0;i<MR;i++)
+        for(int j=0;j<NR/8;j++) _mm512_storeu_pd(c+i*ld+8*j,sum[i][j]);
 }
 
-void pack_b( double* __restrict__ src_b, double* __restrict__ pak_b, int ldb, int n ){
-    for ( int row_i = 0; row_i < k_b; ++row_i ){
-        double* src_b_row_i = src_b + row_i * ldb;
-        double* pak_b_row_i = pak_b + row_i * n_r;
-
-        UNROLL_LOOP( 4 )
-        for ( int n_r_i = 0; n_r_i < (n / n_r); ++n_r_i ){
-            double* src_b_row_n_r_i = src_b_row_i + n_r_i * n_r;
-            double* pak_b_row_n_r_i = pak_b_row_i + n_r_i * k_b * n_r;
-
-            UNROLL_LOOP( n_r )
-            for ( int col_i = 0; col_i < n_r; ++col_i ){
-                *(pak_b_row_n_r_i + col_i) = *(src_b_row_n_r_i + col_i);
+static void pack_a(size_t m,size_t k,const double *restrict a,size_t ld,double *restrict out){
+    for(size_t i=0;i<m;i+=MR){
+        size_t h=smaller(MR,m-i);
+        if(h==MR){
+            for(size_t p=0;p<k;p++,out+=MR)
+                for(int r=0;r<MR;r++) out[r]=a[(i+r)*ld+p];
+        }else{
+            for(size_t p=0;p<k;p++,out+=MR){
+                for(size_t r=0;r<h;r++) out[r]=a[(i+r)*ld+p];
+                for(size_t r=h;r<MR;r++) out[r]=0;
             }
         }
     }
 }
 
-
-void pack_a( double* __restrict__ src_a, double* __restrict__ pak_a, int lda ){
-    for ( int m_r_i = 0; m_r_i < (m_b / m_r); ++m_r_i ){
-        double* src_a_row_m_r_i = src_a + m_r_i * m_r * lda;
-        double* pak_a_row_m_r_i = pak_a + m_r_i * m_r * k_b;
-
-        UNROLL_LOOP( 4 )
-        for ( int row_i = 0; row_i < m_r; ++row_i ){
-            double* src_a_row_i = src_a_row_m_r_i + row_i * lda;
-            double* pak_a_row_i = pak_a_row_m_r_i + row_i;
-
-            UNROLL_LOOP( 8 * 4 )
-            for ( int col_i = 0; col_i < k_b; ++col_i ){
-                *(pak_a_row_i + col_i * m_r) = *(src_a_row_i + col_i);
-            }
-        }
-    }
-}
-
-
-
-void dgemm_tigerlake( int m, int k, int n, \
-                double* src_a, double* src_b, double* src_c, \
-                int lda, int ldb, int ldc )
-{
-    // Memory for \tilde a and \tilde b
-    double* pak_a = (double*)_mm_malloc( m_b * k_b * sizeof( double ), 64 );
-    double* pak_b = (double*)_mm_malloc( k_b * n   * sizeof( double ), 64 );
-
-    for ( int k_b_i = 0; k_b_i < k / k_b; k_b_i++){
-        // Pack \tilde b
-        pack_b( src_b + k_b_i * k_b * ldb, pak_b, ldb, n );
-        for ( int m_b_i = 0; m_b_i < m / m_b; m_b_i++ ){
-            // Pack \tilde a
-            pack_a( src_a + m_b_i * m_b * lda + k_b_i * k_b, pak_a, lda );
-            for ( int n_r_i = 0; n_r_i < n / n_r; n_r_i++ ){
-                for ( int m_r_i = 0; m_r_i < m_b / m_r; m_r_i++ ){
-                    // Inner Kernel (register blocking)
-                    inner_kernel( pak_a + m_r_i * m_r * k_b, \
-                                  pak_b + n_r_i * n_r * k_b, \
-                                  src_c + m_b_i * m_b * ldc + m_r_i * m_r * ldc + n_r_i * n_r, \
-                                  ldc );
+static void pack_b(size_t k,size_t n,const double *restrict b,size_t ld,double *restrict out){
+    for(size_t t=0;t<k;t+=8)
+        for(size_t j=0;j<n;j+=NR){
+            size_t w=smaller(NR,n-j);
+            for(size_t p=t;p<smaller(k,t+8);p++){
+                double *dst=out+j*k+p*NR;
+                if(w==NR) memcpy(dst,b+p*ld+j,NR*sizeof(double));
+                else{
+                    memcpy(dst,b+p*ld+j,w*sizeof(double));
+                    memset(dst+w,0,(NR-w)*sizeof(double));
                 }
             }
         }
-    }
-
-    _mm_free( pak_a );
-    _mm_free( pak_b );
 }
 
-
-void initialize_matrix(double* matrix, int rows, int cols) {
-    for (int i = 0; i < rows * cols; i++) {
-        matrix[i] = (double)(rand() % 100) / 10.0; // Random values between 0.0 and 10.0
+void dgemm_tigerlake(int m,int k,int n,const double *restrict A,
+                     const double *restrict B,double *restrict C,
+                     int lda,int ldb,int ldc){
+    assert(m>=0 && k>=0 && n>=0);
+    if(m<=0 || k<=0 || n<=0) return;
+    assert(lda>=k && ldb>=n && ldc>=n);
+    /* Default packed A micro-panel: 24 KiB. B block: 512 KiB.
+       The 12x16 kernel keeps 24 vectors of eight doubles */
+    size_t M=m,K=k,N=n;
+    /* Skip  for small products with complete tiles. */
+    if(M<=96 && N<=96 && K<=128 && M%MR==0 && N%NR==0){
+        for(size_t i=0;i<M;i+=MR)
+            for(size_t j=0;j<N;j+=NR)
+                kernel(K,A+i*lda,B+j,C+i*ldc+j,ldc,lda,1,ldb);
+        return;
     }
+    size_t cap=smaller(K,KC);
+    double *a=_mm_malloc(up(smaller(M,MC),MR)*cap*sizeof(double),64);
+    double *b=_mm_malloc(up(smaller(N,NC),NR)*cap*sizeof(double),64);
+    if(!a || !b){
+        if(a) _mm_free(a);
+        if(b) _mm_free(b);
+        for(size_t i=0;i<M;i++)
+            for(size_t p=0;p<K;p++)
+                for(size_t j=0;j<N;j++) C[i*ldc+j]+=A[i*lda+p]*B[p*ldb+j];
+        return;
+    }
+    for(size_t I=0;I<M;I+=MC){
+        size_t mb=smaller(MC,M-I);
+        for(size_t P=0;P<K;P+=KC){
+            size_t kb=smaller(KC,K-P);
+            pack_a(mb,kb,A+I*lda+P,lda,a);
+            for(size_t J=0;J<N;J+=NC){
+                size_t nb=smaller(NC,N-J);
+                pack_b(kb,nb,B+P*ldb+J,ldb,b);
+                for(size_t i=0;i<mb;i+=MR)
+                    for(size_t j=0;j<nb;j+=NR){
+                        double *c=C+(I+i)*ldc+J+j;
+                        if(i+MR<=mb && j+NR<=nb)
+                            kernel(kb,a+i*kb,b+j*kb,c,ldc,1,MR,NR);
+                        else{
+                            /* Only copy valid rows and columns at the boundaries. */
+                            double tmp[MR*NR]={0};
+                            size_t h=smaller(MR,mb-i),bytes=smaller(NR,nb-j)*sizeof(double);
+                            for(size_t r=0;r<h;r++) memcpy(tmp+r*NR,c+r*ldc,bytes);
+                            kernel(kb,a+i*kb,b+j*kb,tmp,NR,1,MR,NR);
+                            for(size_t r=0;r<h;r++) memcpy(c+r*ldc,tmp+r*NR,bytes);
+                        }
+                    }
+            }
+        }
+    }
+    _mm_free(b);
+    _mm_free(a);
 }
 
-int main(){
-    int M,N,K,l;
-    l=1024;
-    M = l;N=l;K=l;
-
-    double* A = (double*)malloc(M * K * sizeof(double));
-    double* B = (double*)malloc(K * N * sizeof(double));
-    double* C = (double*)malloc(M * N * sizeof(double));
-
-
-    initialize_matrix(A, M, K);
-    initialize_matrix(B, K, N);
-    memset(C, 0, M * N * sizeof(double));
-
-    if (!A || !B || !C) {
-        fprintf(stderr, "Memory allocation failed.\n");
-        return EXIT_FAILURE;
+#ifdef BENCH
+#include <cblas.h>
+#ifdef _WIN32
+#include <windows.h>
+static double now(void){
+    LARGE_INTEGER t,f;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart/f.QuadPart;
+}
+#else
+#include <time.h>
+static double now(void){
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return t.tv_sec+t.tv_nsec*1e-9;
+}
+#endif
+static double *matrix(size_t rows,size_t cols){
+    static uint32_t seed=17;
+    double *x=_mm_malloc((rows*cols+1)*sizeof(double),64);
+    if(!x) exit(2);
+    /* Signed dyadic fractions give exact sums for these test sizes. */
+    for(size_t i=0;i<rows*cols;i++){
+        seed=1664525u*seed+1013904223u;
+        x[i]=((int)(seed>>22)-512)/512.;
     }
-
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    dgemm_tigerlake(M,K,N,A,B,C,K,N,N);
-    clock_gettime(CLOCK_MONOTONIC, &end);
-
-    // Calculate the elapsed time in microseconds
-    long elapsed_us = (end.tv_sec - start.tv_sec) * 1000000L +
-                      (end.tv_nsec - start.tv_nsec) / 1000;
-    printf("Function took %ld microseconds.\n", elapsed_us);
+    return x;
+}
+static void check(double *c,double *d,size_t count){
+    for(size_t i=0;i<count;i++) if(c[i]!=d[i]){
+        fprintf(stderr,"Mismatch at %zu: %.17g vs %.17g\n",i,c[i],d[i]);
+        exit(1);
+    }
+}
+static void trial(int m,int k,int n,int pad,int reps){
+    int la=k+pad,lb=n+2*pad,lc=n+3*pad;
+    double *a=matrix(m,la),*b=matrix(k,lb),*c=matrix(m,lc),*d=matrix(m,lc);
+    size_t count=(size_t)m*lc;
+    memcpy(d,c,count*sizeof(double));
+    double times[2][31];
+    for(int r=0;r<=reps;r++){
+        for(int s=0;s<2;s++){
+            int which=s^(r&1);
+            double start=now();
+            if(which) cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,
+                                  m,n,k,1.,a,la,b,lb,1.,d,lc);
+            else dgemm_tigerlake(m,k,n,a,b,c,la,lb,lc);
+            double dt=now()-start;
+            if(r){
+                int pos=r-1;
+                while(pos && times[which][pos-1]>dt){
+                    times[which][pos]=times[which][pos-1];
+                    --pos;
+                }
+                times[which][pos]=dt;
+            }
+        }
+        check(c,d,count);
+    }
+    if(reps){
+        double x=times[0][reps/2],y=times[1][reps/2],g=2e-9*m*n*k;
+        printf("%dx%d MC=%d KC=%d NC=%d size=%d custom %.2f ms %.2f GF/s OpenBLAS %.2f ms %.2f GF/s speedup %.3fx\n",
+               MR,NR,MC,KC,NC,m,1e3*x,g/x,1e3*y,g/y,y/x);
+    }
+    _mm_free(a); _mm_free(b); _mm_free(c); _mm_free(d);
+}
+int main(int argc,char **argv){
+    int n=argc>1?atoi(argv[1]):2048,reps=argc>2?atoi(argv[2]):7;
+    if(n<1 || n>8192 || reps<1 || reps>31 || !(reps&1)) return 2;
+    openblas_set_num_threads(1);
+    printf("%s %s threads=%d\n",openblas_get_config(),openblas_get_corename(),openblas_get_num_threads());
+    trial(48,57,48,3,0);
+    trial(1,1,1,1,0);
+    trial(32,512,4,3,0);
+    trial(33,513,27,1,0);
+    trial(19,0,17,2,0);
+    trial(MC+3,KC+1,NC+5,3,0);
+    for(int i=1;i<=32;i++) trial(i,3*i+1,2*i+1,1,0);
+    trial(n,n,n,0,reps);
+    puts("All comparisons passed.");
     return 0;
 }
+#endif
 
-/*
-
-DETERMINING BLOCK SIZE FOR DGEMM ON TIGERLAKE
-
-Optimizing DGEMM (Double-precision General Matrix Multiplication) for  Tiger Lake  requires selecting the right  block sizes (`m_b`, `n_r`, `k_b`)  based on:  
-1.  Cache sizes  (to minimize cache misses and reuse data efficiently).  
-2.  Number of registers  (to maximize register utilization).  
-3.  Memory bandwidth and latency  (to ensure efficient memory access patterns).  
-
----
-
-    1: Tiger Lake Architecture 
-1.1. Cache Hierarchy in Tiger Lake (11th Gen Intel Core) 
-|  Cache Level  |  Size per Core  |  Latency   |
-|---------------|----------------|-------------|
-| L1 (Data)     |  48 KB        | ~4 cycles  |
-| L2            |  1.25 MB       | ~12 cycles |
-| L3 (Shared)   |  Up to 12 MB   | ~36 cycles |
-
-  Goal:  Fit as much of the working set (blocks of matrices A, B, and C) into L1 or L2 cache.
-
-2. Registers Available for AVX2 (256-bit) 
-Each  Intel Tiger Lake  core has  16 vector registers  (`ymm0`-`ymm15`), each holding  4 double-precision (`double`) values  (256-bit registers).  
-So, in total:
--  Max storage per register  = `16 registers × 4 doubles = 64 doubles (~512 bytes)`
-
-  Goal:  Ensure that a register block (submatrix of `C`) fits within registers to  avoid spilling into L1 cache .
-
-    Step 2: Determining Block Sizes (`m_b`, `n_r`, `k_b`) 
-We select `m_b`, `n_r`, and `k_b` based on cache and register constraints.
-
-1. Choosing `m_r × n_r` (Register Blocking) 
-Since AVX2 works with  4 doubles per 256-bit register , we aim to  keep an entire submatrix of `C` in registers .
-
-      Optimal choice: 
-- `m_r = 8` (uses `8 × 4 = 32` doubles, fitting into 8 registers)
-- `n_r = 4` (uses 4 registers)
-- Total registers used = `8 + 4 = 12` (fits within 16 available registers)
-  
-  Why?  This ensures that an entire  8×4 block of C  stays in registers during computation, reducing cache accesses.
-
-  2. Choosing `k_b` (Panel Width for Matrix A and B) 
-  Guideline:  Choose `k_b` to  fit the panel of `B` in L1/L2 cache  to avoid excessive memory traffic.
-
-- Each panel of `B` (size `k_b × n_r`) must fit in L1 or L2 cache.
-- Each panel of `A` (size `m_r × k_b`) should also fit into L2.
-
-      Approximate L2 Cache Usage 
--  Size of `A` block (`m_b × k_b`)   
-  - `32 × 512` doubles = `128 KB` (fits in L2)
--  Size of `B` block (`k_b × n_r`)   
-  - `512 × 4` doubles = `16 KB` (fits in L1)
-
-  Choice:  `k_b = 512` is a good balance to leverage L2 while keeping `B` blocks in L1.
-
-  3. Choosing `m_b` (Row Blocking for `A`) 
-  Guideline:  Choose `m_b` so that multiple  panels of `A` fit in L2 .
-
-- We already set `m_r = 8`, and a block should be a multiple of `m_r`.
--  Empirical choice:  `m_b = 32` ensures multiple `m_r` blocks fit well into L2.
-
-    Final Block Size Choices for Tiger Lake 
-|  Block Size  |  Chosen Value  |  Justification  |
-|--------------|---------------|------------------|
-| `m_r`       |  8          | Fits in registers (uses 8 out of 16 registers) |
-| `n_r`       |  4          | Fits in registers (uses 4 out of 16 registers) |
-| `m_b`       |  32         | Fits in L2 (smaller blocks for better reuse) |
-| `k_b`       |  512        | Fits L1 (B-panel), fits L2 (A-panel) |
-
-These values balance  register blocking, cache reuse, and memory bandwidth efficiency .
-
----
-
-  3: Optimizing Memory Access 
--  A-panel (`m_b × k_b`) is loaded from memory and reused for multiple `B` panels. 
--  B-panel (`k_b × n_r`) fits in L1 cache, so it is reused for multiple `A` rows. 
--  C-panel (`m_b × n_r`) stays in registers for computation before being written to memory. 
--  Use `_mm_prefetch()` to prefetch next `A` and `B` panels. 
-
----
-
-Conclusion 
-By carefully selecting `m_b = 32`, `n_r = 4`, `k_b = 512`, we:
-  Maximize register utilization  (keep an entire submatrix of C in registers).  
-  Minimize cache misses  (fit B in L1, A in L2).  
-  Reduce memory traffic  (reuse A and B efficiently).  
-
-This approach  significantly boosts DGEMM performance  on  Intel Tiger Lake  CPUs. 
-
-*/
